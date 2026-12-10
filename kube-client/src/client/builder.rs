@@ -20,7 +20,7 @@ use tracing::Span;
 use super::body::Body;
 use crate::{
     Client, Config, Error, Result,
-    client::{ConfigExt, retry::RetryPolicy},
+    client::{ConfigExt, auth::Auth, retry::RetryPolicy},
 };
 
 /// HTTP body of a dynamic backing type.
@@ -239,7 +239,8 @@ where
                         proxy_url.clone(),
                         connector,
                     );
-                    make_generic_builder(executor, connector, config)
+                    let auth = config.resolve_auth()?;
+                    make_generic_builder(executor, connector, config, auth)
                 }
 
                 #[cfg(not(feature = "socks5"))]
@@ -256,7 +257,8 @@ where
                         hyper_util::client::legacy::connect::proxy::Tunnel::new(proxy_url.clone(), connector);
                     let connector = with_proxy_basic_auth(proxy_url, connector);
 
-                    make_generic_builder(executor, connector, config)
+                    let auth = config.resolve_auth()?;
+                    make_generic_builder(executor, connector, config, auth)
                 }
 
                 #[cfg(not(feature = "http-proxy"))]
@@ -269,10 +271,15 @@ where
             Some(proxy_url) if proxy_url.scheme_str() == Some("https") => {
                 #[cfg(all(feature = "http-proxy", any(feature = "rustls-tls", feature = "openssl-tls")))]
                 {
+                    // The proxy's TLS connector presents the same exec identity as the cluster's.
+                    let auth = config.resolve_auth()?;
+                    let (exec_identity, _) = auth.exec_identity_pem();
                     #[cfg(feature = "rustls-tls")]
-                    let proxy_connector = config.rustls_https_connector_with_connector(connector)?;
+                    let proxy_connector =
+                        config.rustls_https_connector_with_identity(connector, exec_identity)?;
                     #[cfg(all(not(feature = "rustls-tls"), feature = "openssl-tls"))]
-                    let proxy_connector = config.openssl_https_connector_with_connector(connector)?;
+                    let proxy_connector =
+                        config.openssl_https_connector_with_identity(connector, exec_identity)?;
 
                     let connector = hyper_util::client::legacy::connect::proxy::Tunnel::new(
                         proxy_url.clone(),
@@ -280,7 +287,7 @@ where
                     );
                     let connector = with_proxy_basic_auth(proxy_url, connector);
 
-                    make_generic_builder(executor, connector, config)
+                    make_generic_builder(executor, connector, config, auth)
                 }
 
                 #[cfg(all(
@@ -300,17 +307,24 @@ where
                 proxy_url: Box::new(proxy_url.clone()),
             }),
 
-            None => make_generic_builder(executor, connector, config),
+            None => {
+                let auth = config.resolve_auth()?;
+                make_generic_builder(executor, connector, config, auth)
+            }
         }
     }
 }
 
 /// Helper function for implementation of [`TryFrom<Config>`] for [`ClientBuilder`].
 /// Ignores [`Config::proxy_url`], which at this point is already handled.
+///
+/// `auth` is [`Config::auth_info`], resolved once by the caller. The auth layer, the TLS client
+/// identity and the client's expiry all come from it, so an exec plugin runs once per build.
 fn make_generic_builder<E, H>(
     executor: E,
     connector: H,
     config: Config,
+    auth: Auth,
 ) -> Result<ClientBuilder<GenericService>, Error>
 where
     H: 'static + Clone + Send + Sync + Service<http::Uri>,
@@ -320,7 +334,8 @@ where
     E: hyper::rt::Executor<Pin<Box<dyn Future<Output = ()> + Send>>> + Send + Sync + Clone + 'static,
 {
     let default_ns = config.default_namespace.clone();
-    let auth_layer = config.auth_layer()?;
+    let (exec_identity, expiration) = auth.exec_identity_pem();
+    let auth_layer = auth.into_layer();
 
     let client: hyper_util::client::legacy::Client<_, Body> = {
         // Current TLS feature precedence when more than one are set:
@@ -329,9 +344,12 @@ where
         // Create a custom client to use something else.
         // If TLS features are not enabled, http connector will be used.
         #[cfg(feature = "rustls-tls")]
-        let connector = config.rustls_https_connector_with_connector(connector)?;
+        let connector = config.rustls_https_connector_with_identity(connector, exec_identity)?;
         #[cfg(all(not(feature = "rustls-tls"), feature = "openssl-tls"))]
-        let connector = config.openssl_https_connector_with_connector(connector)?;
+        let connector = config.openssl_https_connector_with_identity(connector, exec_identity)?;
+        // Without a TLS stack there is no handshake to present the identity in.
+        #[cfg(all(not(feature = "rustls-tls"), not(feature = "openssl-tls")))]
+        let _ = exec_identity;
         #[cfg(all(not(feature = "rustls-tls"), not(feature = "openssl-tls")))]
         if config.cluster_url.scheme() == Some(&http::uri::Scheme::HTTPS) {
             // no tls stack situation only works with http scheme
@@ -424,8 +442,6 @@ where
         .map_err(BoxError::from)
         .service(client);
 
-    let (_, expiration) = config.exec_identity_pem();
-
     let client = ClientBuilder::new(
         service
             .map_response_body(|body| {
@@ -515,8 +531,13 @@ mod tests {
 
         // confirm gzip echoed back with default config
         let config = Config { ..Config::new(uri) };
-        let client =
-            make_generic_builder(TokioExecutor::new(), HttpConnector::new(), config.clone())?.build();
+        let client = make_generic_builder(
+            TokioExecutor::new(),
+            HttpConnector::new(),
+            config.clone(),
+            Auth::None,
+        )?
+        .build();
         let response = client.request_text(http::Request::default()).await?;
         assert_eq!(&response, "gzip");
 
@@ -525,7 +546,8 @@ mod tests {
             disable_compression: true,
             ..config
         };
-        let client = make_generic_builder(TokioExecutor::new(), HttpConnector::new(), config)?.build();
+        let client =
+            make_generic_builder(TokioExecutor::new(), HttpConnector::new(), config, Auth::None)?.build();
         let response = client.request_text(http::Request::default()).await?;
         assert_eq!(&response, "");
 
